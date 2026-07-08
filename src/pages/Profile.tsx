@@ -4,11 +4,21 @@ import { totalWatchedEpisodes, useStore } from '../state/store';
 import { shows } from '../data/shows';
 import { Poster } from '../components/Poster';
 import { Link } from 'react-router-dom';
+import { useAuth } from '../state/auth';
 
 export function Profile() {
-  const { state, resetProgress } = useStore();
+  const { state, clearAllData } = useStore();
+  const { user, signOut } = useAuth();
   const episodes = totalWatchedEpisodes(state);
   const followedShows = shows.filter((s) => state.following.includes(s.id));
+
+  const displayName: string = user?.user_metadata?.display_name || user?.email?.split('@')[0] || 'You';
+  const initials = displayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]!.toUpperCase())
+    .join('');
 
   return (
     <div>
@@ -16,10 +26,10 @@ export function Profile() {
 
       <section className="flex flex-col items-center px-4 pt-2 text-center">
         <div className="flex h-20 w-20 items-center justify-center rounded-full bg-gradient-to-br from-accent to-accent-2 text-2xl font-bold text-white">
-          PK
+          {initials}
         </div>
-        <h2 className="mt-3 text-lg font-bold text-text">Prasad Kale</h2>
-        <p className="text-sm text-muted">@prasadkale</p>
+        <h2 className="mt-3 text-lg font-bold text-text">{displayName}</h2>
+        <p className="text-sm text-muted">{user?.email}</p>
 
         <div className="mt-5 flex w-full divide-x divide-border rounded-xl border border-border bg-surface">
           <ProfileStat label="Episodes" value={episodes} />
@@ -68,16 +78,22 @@ export function Profile() {
         </div>
       </section>
 
-      <section className="px-4 pb-4">
+      <section className="flex flex-col gap-2 px-4 pb-4">
         <button
           onClick={() => {
-            if (confirm('Reset all your watch progress, ratings, and follows back to the defaults?')) {
-              resetProgress();
+            if (confirm('Delete all your watch progress, ratings, and follows? This cannot be undone.')) {
+              clearAllData();
             }
           }}
           className="w-full rounded-xl border border-border py-2.5 text-sm font-semibold text-muted"
         >
-          Reset demo progress
+          Clear all my data
+        </button>
+        <button
+          onClick={() => signOut()}
+          className="w-full rounded-xl border border-border py-2.5 text-sm font-semibold text-red-400"
+        >
+          Sign out
         </button>
       </section>
     </div>

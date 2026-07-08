@@ -1,140 +1,191 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { WatchState } from '../types';
 import { allEpisodesSorted, getShow, shows } from '../data/shows';
+import { supabase } from '../lib/supabase';
+import { useAuth } from './auth';
 
-const STORAGE_KEY = 'tvtime-app.state.v1';
-
-const DEFAULT_FOLLOWING = [
-  'ember-city',
-  'north-star-academy',
-  'the-quiet-hour',
-  'kettle-and-vine',
-  'circuit-breakers',
-];
-
-function seedWatched(): Record<string, string[]> {
-  const watched: Record<string, string[]> = {};
-  for (const showId of DEFAULT_FOLLOWING) {
-    const show = getShow(showId);
-    if (!show) continue;
-    const eps = allEpisodesSorted(show).filter((e) => e.airDate <= '2026-07-03');
-    // mark all but the last two aired episodes as watched, to leave "up next" items
-    const watchCount = Math.max(0, eps.length - 2);
-    watched[showId] = eps.slice(0, watchCount).map((e) => e.id);
-  }
-  return watched;
-}
-
-function defaultState(): WatchState {
-  return {
-    watched: seedWatched(),
-    lastWatched: {
-      'ember-city': '2026-07-02T21:00:00Z',
-      'kettle-and-vine': '2026-06-29T19:00:00Z',
-    },
-    following: DEFAULT_FOLLOWING,
-    ratings: { 'blacktide': 10, 'the-understudy': 9 },
-  };
-}
-
-function loadState(): WatchState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return defaultState();
-    const parsed = JSON.parse(raw);
-    return {
-      watched: parsed.watched ?? {},
-      lastWatched: parsed.lastWatched ?? {},
-      following: parsed.following ?? [],
-      ratings: parsed.ratings ?? {},
-    };
-  } catch {
-    return defaultState();
-  }
+function emptyState(): WatchState {
+  return { watched: {}, lastWatched: {}, following: [], ratings: {} };
 }
 
 interface StoreValue {
   state: WatchState;
+  loading: boolean;
   isWatched: (showId: string, episodeId: string) => boolean;
   toggleEpisode: (showId: string, episodeId: string) => void;
   markSeasonWatched: (showId: string, seasonNumber: number, watched: boolean) => void;
   isFollowing: (showId: string) => boolean;
   toggleFollow: (showId: string) => void;
   rateShow: (showId: string, rating: number) => void;
-  resetProgress: () => void;
+  clearAllData: () => void;
 }
 
 const StoreContext = createContext<StoreValue | null>(null);
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<WatchState>(() => loadState());
+  const { user } = useAuth();
+  const userId = user!.id;
+  const [state, setState] = useState<WatchState>(emptyState);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  }, [state]);
+    let cancelled = false;
+    setLoading(true);
+
+    async function load() {
+      const [followsRes, watchedRes, ratingsRes] = await Promise.all([
+        supabase.from('follows').select('show_id').eq('user_id', userId),
+        supabase.from('watched_episodes').select('show_id, episode_id, watched_at').eq('user_id', userId),
+        supabase.from('ratings').select('show_id, rating').eq('user_id', userId),
+      ]);
+      if (cancelled) return;
+
+      const watched: Record<string, string[]> = {};
+      const lastWatched: Record<string, string> = {};
+      for (const row of watchedRes.data ?? []) {
+        (watched[row.show_id] ??= []).push(row.episode_id);
+        if (!lastWatched[row.show_id] || row.watched_at > lastWatched[row.show_id]) {
+          lastWatched[row.show_id] = row.watched_at;
+        }
+      }
+      const ratings: Record<string, number> = {};
+      for (const row of ratingsRes.data ?? []) ratings[row.show_id] = row.rating;
+
+      setState({
+        watched,
+        lastWatched,
+        following: (followsRes.data ?? []).map((r) => r.show_id),
+        ratings,
+      });
+      setLoading(false);
+    }
+
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
 
   const isWatched = useCallback(
     (showId: string, episodeId: string) => state.watched[showId]?.includes(episodeId) ?? false,
     [state.watched],
   );
 
-  const toggleEpisode = useCallback((showId: string, episodeId: string) => {
-    setState((prev) => {
-      const current = prev.watched[showId] ?? [];
-      const next = current.includes(episodeId)
-        ? current.filter((id) => id !== episodeId)
-        : [...current, episodeId];
-      return {
-        ...prev,
-        watched: { ...prev.watched, [showId]: next },
-        lastWatched: { ...prev.lastWatched, [showId]: new Date().toISOString() },
-      };
-    });
-  }, []);
+  const toggleEpisode = useCallback(
+    (showId: string, episodeId: string) => {
+      const wasWatched = state.watched[showId]?.includes(episodeId) ?? false;
+      const nowIso = new Date().toISOString();
 
-  const markSeasonWatched = useCallback((showId: string, seasonNumber: number, watched: boolean) => {
-    const show = getShow(showId);
-    if (!show) return;
-    const season = show.seasons.find((s) => s.number === seasonNumber);
-    if (!season) return;
-    const ids = season.episodes.map((e) => e.id);
-    setState((prev) => {
-      const current = new Set(prev.watched[showId] ?? []);
-      if (watched) {
-        ids.forEach((id) => current.add(id));
-      } else {
-        ids.forEach((id) => current.delete(id));
-      }
-      return {
-        ...prev,
-        watched: { ...prev.watched, [showId]: Array.from(current) },
-        lastWatched: { ...prev.lastWatched, [showId]: new Date().toISOString() },
-      };
-    });
-  }, []);
+      setState((prev) => {
+        const current = prev.watched[showId] ?? [];
+        const next = current.includes(episodeId)
+          ? current.filter((id) => id !== episodeId)
+          : [...current, episodeId];
+        return {
+          ...prev,
+          watched: { ...prev.watched, [showId]: next },
+          lastWatched: { ...prev.lastWatched, [showId]: nowIso },
+        };
+      });
+
+      const query = wasWatched
+        ? supabase.from('watched_episodes').delete().eq('user_id', userId).eq('episode_id', episodeId)
+        : supabase.from('watched_episodes').insert({ user_id: userId, show_id: showId, episode_id: episodeId });
+      query.then(({ error }) => {
+        if (error) console.error('Failed to sync watched episode', error);
+      });
+    },
+    [state.watched, userId],
+  );
+
+  const markSeasonWatched = useCallback(
+    (showId: string, seasonNumber: number, watched: boolean) => {
+      const show = getShow(showId);
+      if (!show) return;
+      const season = show.seasons.find((s) => s.number === seasonNumber);
+      if (!season) return;
+      const ids = season.episodes.map((e) => e.id);
+      const nowIso = new Date().toISOString();
+
+      setState((prev) => {
+        const current = new Set(prev.watched[showId] ?? []);
+        if (watched) ids.forEach((id) => current.add(id));
+        else ids.forEach((id) => current.delete(id));
+        return {
+          ...prev,
+          watched: { ...prev.watched, [showId]: Array.from(current) },
+          lastWatched: { ...prev.lastWatched, [showId]: nowIso },
+        };
+      });
+
+      const query = watched
+        ? supabase.from('watched_episodes').upsert(ids.map((episode_id) => ({ user_id: userId, show_id: showId, episode_id })))
+        : supabase.from('watched_episodes').delete().eq('user_id', userId).in('episode_id', ids);
+      query.then(({ error }) => {
+        if (error) console.error('Failed to sync season watch state', error);
+      });
+    },
+    [userId],
+  );
 
   const isFollowing = useCallback((showId: string) => state.following.includes(showId), [state.following]);
 
-  const toggleFollow = useCallback((showId: string) => {
-    setState((prev) => ({
-      ...prev,
-      following: prev.following.includes(showId)
-        ? prev.following.filter((id) => id !== showId)
-        : [...prev.following, showId],
-    }));
-  }, []);
+  const toggleFollow = useCallback(
+    (showId: string) => {
+      const wasFollowing = state.following.includes(showId);
+      setState((prev) => ({
+        ...prev,
+        following: wasFollowing ? prev.following.filter((id) => id !== showId) : [...prev.following, showId],
+      }));
 
-  const rateShow = useCallback((showId: string, rating: number) => {
-    setState((prev) => ({ ...prev, ratings: { ...prev.ratings, [showId]: rating } }));
-  }, []);
+      const query = wasFollowing
+        ? supabase.from('follows').delete().eq('user_id', userId).eq('show_id', showId)
+        : supabase.from('follows').insert({ user_id: userId, show_id: showId });
+      query.then(({ error }) => {
+        if (error) console.error('Failed to sync follow state', error);
+      });
+    },
+    [state.following, userId],
+  );
 
-  const resetProgress = useCallback(() => {
-    setState(defaultState());
-  }, []);
+  const rateShow = useCallback(
+    (showId: string, rating: number) => {
+      setState((prev) => ({ ...prev, ratings: { ...prev.ratings, [showId]: rating } }));
+      supabase
+        .from('ratings')
+        .upsert({ user_id: userId, show_id: showId, rating, updated_at: new Date().toISOString() })
+        .then(({ error }) => {
+          if (error) console.error('Failed to sync rating', error);
+        });
+    },
+    [userId],
+  );
+
+  const clearAllData = useCallback(() => {
+    setState(emptyState());
+    Promise.all([
+      supabase.from('follows').delete().eq('user_id', userId),
+      supabase.from('watched_episodes').delete().eq('user_id', userId),
+      supabase.from('ratings').delete().eq('user_id', userId),
+    ]).then((results) => {
+      const failed = results.find((r) => r.error);
+      if (failed?.error) console.error('Failed to clear data', failed.error);
+    });
+  }, [userId]);
 
   const value = useMemo<StoreValue>(
-    () => ({ state, isWatched, toggleEpisode, markSeasonWatched, isFollowing, toggleFollow, rateShow, resetProgress }),
-    [state, isWatched, toggleEpisode, markSeasonWatched, isFollowing, toggleFollow, rateShow, resetProgress],
+    () => ({
+      state,
+      loading,
+      isWatched,
+      toggleEpisode,
+      markSeasonWatched,
+      isFollowing,
+      toggleFollow,
+      rateShow,
+      clearAllData,
+    }),
+    [state, loading, isWatched, toggleEpisode, markSeasonWatched, isFollowing, toggleFollow, rateShow, clearAllData],
   );
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
